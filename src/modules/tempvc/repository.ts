@@ -56,16 +56,6 @@ export async function setApelido(
 	);
 }
 
-export async function clearApelido(
-	guildId: string,
-	userId: string,
-): Promise<void> {
-	await query(`DELETE FROM tc_apelidos WHERE guild_id = $1 AND user_id = $2`, [
-		guildId,
-		userId,
-	]);
-}
-
 export interface ApelidoRow {
 	user_id: string;
 	name: string;
@@ -92,6 +82,17 @@ export async function isTempChannel(channelId: string): Promise<boolean> {
 		channelId,
 	]);
 	return (res.rowCount ?? 0) > 0;
+}
+
+export async function listOwnedChannels(
+	guildId: string,
+	ownerId: string,
+): Promise<string[]> {
+	const res = await query<{ channel_id: string }>(
+		`SELECT channel_id FROM tc_channels WHERE guild_id = $1 AND owner_id = $2`,
+		[guildId, ownerId],
+	);
+	return res.rows.map((r) => r.channel_id);
 }
 
 export async function addChannel(
