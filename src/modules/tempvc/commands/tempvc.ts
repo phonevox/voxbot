@@ -1,5 +1,6 @@
 import {
 	ChannelType,
+	type Guild,
 	PermissionFlagsBits,
 	SlashCommandBuilder,
 } from "discord.js";
@@ -8,10 +9,10 @@ import { CommandCategory } from "@/types";
 import { channelMention, EmbedFormatter, userMention } from "@/utils/format";
 import {
 	addGenerator,
-	clearApelido,
 	isGenerator,
 	listApelidos,
 	listGenerators,
+	listOwnedChannels,
 	removeGenerator,
 	setApelido,
 } from "../repository";
@@ -23,6 +24,10 @@ const MAX_APELIDO_LENGTH = 100;
 // paginação de verdade (como o /help) se algum servidor realmente precisar listar mais que isso.
 const MAX_LIST_ITEMS = 40;
 
+// O Discord só deixa renomear um canal 2x a cada 10 min - passando disso a request fica na fila
+// do discord.js esperando o limite. Não segura a resposta por tanto tempo: avisa e deixa na fila.
+const RENAME_WAIT_MS = 5_000;
+
 export default defineCommand({
 	name: "tempvc",
 	description: "Canais de voz temporários.",
@@ -32,24 +37,23 @@ export default defineCommand({
 	options: new SlashCommandBuilder()
 		.addSubcommand((sub) =>
 			sub
-				.setName("apelido")
+				.setName("renomear")
 				.setDescription(
-					"Define o nome que seus próximos canais temporários vão usar. Rode sem nome para resetar.",
+					"Renomeia seu canal temporário (o atual e os próximos).",
+				)
+				.addStringOption((opt) =>
+					opt
+						.setName("nome")
+						.setDescription("Novo nome do canal")
+						.setMaxLength(MAX_APELIDO_LENGTH)
+						.setRequired(true),
 				)
 				.addUserOption((opt) =>
 					opt
 						.setName("user")
 						.setDescription(
-							"De quem alterar o apelido (padrão: você mesmo). Requer Gerenciar Canais para outra pessoa.",
+							"De quem renomear o canal (padrão: você mesmo). Requer Gerenciar Canais para outra pessoa.",
 						),
-				)
-				.addStringOption((opt) =>
-					opt
-						.setName("nome")
-						.setDescription(
-							"Nome para os próximos canais temporários (deixe em branco para resetar)",
-						)
-						.setMaxLength(MAX_APELIDO_LENGTH),
 				),
 		)
 		.addSubcommand((sub) =>
@@ -92,29 +96,29 @@ export default defineCommand({
 			interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels) ??
 			false;
 
-		if (sub === "apelido") {
+		if (sub === "renomear") {
 			const targetUser = interaction.options.getUser("user");
 			const isSelf = !targetUser || targetUser.id === interaction.user.id;
 
 			if (!isSelf && !hasManageChannels()) {
 				await interaction.reply({
 					...EmbedFormatter.error(
-						"Você precisa da permissão **Gerenciar Canais** para alterar o apelido de outra pessoa.",
+						"Você precisa da permissão **Gerenciar Canais** para renomear o canal de outra pessoa.",
 					),
 					ephemeral: true,
 				});
 				return;
 			}
 
-			const name = interaction.options.getString("nome")?.trim();
-			const targetId = targetUser?.id ?? interaction.user.id;
-			const reply = await applyApelido(
-				guild.id,
-				targetId,
+			await interaction.deferReply({ ephemeral: true });
+			const name = interaction.options.getString("nome", true).trim();
+			const reply = await renomear(
+				guild,
+				targetUser?.id ?? interaction.user.id,
 				name,
 				isSelf ? undefined : targetUser.toString(),
 			);
-			await interaction.reply({ ...reply, ephemeral: true });
+			await interaction.editReply(reply);
 			return;
 		}
 
@@ -164,26 +168,31 @@ export default defineCommand({
 			message.member?.permissions.has(PermissionFlagsBits.ManageChannels) ??
 			false;
 
-		if (sub === "apelido") {
-			const targetUser = await args.getUser("user");
-			const isSelf = !targetUser || targetUser.id === message.author.id;
+		if (sub === "renomear") {
+			// O nome é texto livre com espaços e vem antes do user opcional - o schema só sabe
+			// fazer o ÚLTIMO campo guloso, então separa na mão: menção no fim = user.
+			const tokens = [...args.getRawArgs()];
+			const mentionId = tokens.at(-1)?.match(/^<@!?(\d+)>$/)?.[1];
+			if (mentionId) tokens.pop();
+			const name = tokens.join(" ").trim();
+
+			const targetId = mentionId ?? message.author.id;
+			const isSelf = targetId === message.author.id;
 
 			if (!isSelf && !hasManageChannels()) {
 				await message.reply(
 					EmbedFormatter.error(
-						"Você precisa da permissão **Gerenciar Canais** para alterar o apelido de outra pessoa.",
+						"Você precisa da permissão **Gerenciar Canais** para renomear o canal de outra pessoa.",
 					),
 				);
 				return;
 			}
 
-			const name = args.getString("nome")?.trim();
-			const targetId = targetUser?.id ?? message.author.id;
-			const reply = await applyApelido(
-				guild.id,
+			const reply = await renomear(
+				guild,
 				targetId,
 				name,
-				isSelf ? undefined : targetUser.toString(),
+				isSelf ? undefined : userMention(targetId),
 			);
 			await message.reply(reply);
 			return;
@@ -232,28 +241,24 @@ export default defineCommand({
 
 		await message.reply(
 			EmbedFormatter.warn(
-				"Use `apelido`, `gerador`, `geradores` ou `apelidos`.",
+				"Use `renomear`, `gerador`, `geradores` ou `apelidos`.",
 			),
 		);
 	},
 });
 
-async function applyApelido(
-	guildId: string,
+/**
+ * Salva o nome como apelido (vale pros próximos canais temporários do usuário) e já renomeia
+ * os canais temporários que ele tem abertos agora.
+ */
+async function renomear(
+	guild: Guild,
 	userId: string,
-	name: string | undefined,
+	name: string,
 	targetLabel: string | undefined,
 ) {
-	// Sempre no meio da frase (nunca no início) pra não precisar de lógica de capitalização.
-	const subject = targetLabel
-		? `os próximos canais temporários de ${targetLabel}`
-		: "seus próximos canais temporários";
-
 	if (!name) {
-		await clearApelido(guildId, userId);
-		return EmbedFormatter.success(
-			`Resetado - ${subject} vão usar o nome padrão.`,
-		);
+		return EmbedFormatter.warn("Informe o novo nome do canal.");
 	}
 
 	if (name.length > MAX_APELIDO_LENGTH) {
@@ -262,9 +267,54 @@ async function applyApelido(
 		);
 	}
 
-	await setApelido(guildId, userId, name);
-	return EmbedFormatter.success(
-		`A partir de agora, ${subject} vão se chamar **${name}**.`,
+	await setApelido(guild.id, userId, name);
+
+	// Sempre no meio da frase (nunca no início) pra não precisar de lógica de capitalização.
+	const subject = targetLabel
+		? `os canais temporários de ${targetLabel}`
+		: "seus canais temporários";
+
+	const channels = [];
+	for (const id of await listOwnedChannels(guild.id, userId)) {
+		const channel =
+			guild.channels.cache.get(id) ??
+			(await guild.channels.fetch(id).catch(() => null));
+		if (channel?.isVoiceBased()) channels.push(channel);
+	}
+
+	if (!channels.length) {
+		return EmbedFormatter.success(
+			`A partir de agora, ${subject} vão se chamar **${name}**.`,
+		);
+	}
+
+	const renamed = Promise.all(channels.map((c) => c.setName(name))).then(
+		() => "ok" as const,
+		() => "error" as const,
+	);
+	let timer: NodeJS.Timeout | undefined;
+	const result = await Promise.race([
+		renamed,
+		new Promise<"timeout">((resolve) => {
+			timer = setTimeout(() => resolve("timeout"), RENAME_WAIT_MS);
+		}),
+	]);
+	clearTimeout(timer);
+
+	if (result === "ok") {
+		return EmbedFormatter.success(
+			`Renomeado - ${subject} agora se chamam **${name}**, inclusive os próximos.`,
+		);
+	}
+
+	if (result === "timeout") {
+		return EmbedFormatter.info(
+			`Nome salvo - ${subject} vão se chamar **${name}**. O Discord só permite renomear um canal 2 vezes a cada 10 minutos, então o canal atual muda assim que o limite liberar.`,
+		);
+	}
+
+	return EmbedFormatter.warn(
+		`Nome salvo para os próximos canais, mas não consegui renomear o atual - verifique se o bot tem permissão de **Gerenciar Canais** nele.`,
 	);
 }
 
